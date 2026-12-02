@@ -5,7 +5,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
@@ -24,8 +23,6 @@ import neth.iecal.curbox.utils.AccessibilityHelper
 import neth.iecal.curbox.utils.TimeTools
 import java.time.Instant
 import java.time.ZoneId
-import kotlin.text.endsWith
-import kotlin.text.substring
 
 class WebsiteUsageTracker {
 
@@ -114,36 +111,6 @@ class WebsiteUsageTracker {
         }
     }
 
-    private fun filterOutUrlFromPlainText(inputText: String?): String? {
-        if (inputText.isNullOrBlank()) return null
-
-        Log.d("website", "filtering url $inputText")
-        val urlRegex = Regex(
-            pattern = """(?:https?://|www\.)?[^\s<>\"']+""",
-            option = RegexOption.IGNORE_CASE
-        )
-
-        for (match in urlRegex.findAll(inputText)) {
-            val cleanUrl = match.value
-                .trimStart('(', '[', '{')
-                .trimEnd('.', ',', ')', ']', '}', '!', ';', ':')
-            val uriText = if (cleanUrl.startsWith("http://", ignoreCase = true) ||
-                cleanUrl.startsWith("https://", ignoreCase = true)
-            ) cleanUrl else "https://$cleanUrl"
-
-            val uri = runCatching { java.net.URI(uriText) }.getOrNull() ?: continue
-            val host = uri.host ?: continue
-            if (!host.contains('.')) continue
-
-            val normalizedHost = host.removePrefix("www.")
-            val path = uri.rawPath.orEmpty().let { if (it == "/") "" else it }
-            val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-            val fragment = uri.rawFragment?.let { "#$it" }.orEmpty()
-            return "$normalizedHost$path$query$fragment"
-        }
-
-        return null
-    }
     fun onEvent(event: AccessibilityEvent?) {
         if (destroyed || event == null) return
         
@@ -157,12 +124,15 @@ class WebsiteUsageTracker {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED &&
-            event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+            event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+            event.eventType != AccessibilityEvent.TYPE_VIEW_FOCUSED &&
+            event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
         ) {
             return
         }
 
         val rootNode = service.rootInActiveWindow ?: return
+        if (rootNode.packageName?.toString() != packageName) return
         val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return
 
 
@@ -176,13 +146,16 @@ class WebsiteUsageTracker {
                 urlBarInfo.displayUrlBarId
             ) ?: return
             Log.d("found node",nodes.toString())
-            val text = (nodes.text ?: nodes.contentDescription).toString()
-
-            if (text.isNotEmpty()) {
-                val filteredUrl = filterOutUrlFromPlainText(text)
-                val siteInfo = extractSiteInfo(filteredUrl?:text)
-                if (siteInfo.domain.isNotEmpty()) {
-                    mainHandler.post { observeWebsite(packageName, siteInfo) }
+            val observation = WebsiteObservation.fromUrlBar(
+                packageName,
+                (nodes.text ?: nodes.contentDescription)?.toString(),
+                nodes.isFocused,
+                urlBarInfo.ignoreWhileFocused
+            )
+            mainHandler.post {
+                if (!destroyed) {
+                    if (observation == null) leaveCurrentWebsite()
+                    else observeWebsite(observation)
                 }
             }
         } catch (e: Exception) {
@@ -190,18 +163,17 @@ class WebsiteUsageTracker {
         }
     }
 
-    private data class SiteInfo(val domain: String, val urlIdentifier: String)
     private data class HourSlice(val date: String, val hour: Int, val durationMs: Long)
 
-    private fun observeWebsite(packageName: String, siteInfo: SiteInfo) {
+    private fun observeWebsite(observation: WebsiteObservation) {
         if (destroyed) return
-        if (siteInfo.urlIdentifier == currentUrlIdentifier && packageName == currentPackage) return
+        if (observation.urlIdentifier == currentUrlIdentifier && observation.packageName == currentPackage) return
 
-        Log.d("saving session", siteInfo.urlIdentifier)
+        Log.d("saving session", observation.urlIdentifier)
         saveSession()
-        currentDomain = siteInfo.domain
-        currentUrlIdentifier = siteInfo.urlIdentifier
-        currentPackage = packageName
+        currentDomain = observation.domain
+        currentUrlIdentifier = observation.urlIdentifier
+        currentPackage = observation.packageName
         domainStartTimeMs = if (trackingEnabled) SystemClock.uptimeMillis() else 0L
         emitCurrentObservation()
         saveInitialSession()
@@ -215,6 +187,8 @@ class WebsiteUsageTracker {
     }
 
     private fun leaveCurrentWebsite() {
+        recheckJob?.cancel()
+        recheckJob = null
         if (currentPackage == null) return
         saveSession()
         currentPackage = null
@@ -253,30 +227,6 @@ class WebsiteUsageTracker {
         }
         return slices
     }
-
-    private fun extractSiteInfo(urlText: String): SiteInfo {
-        return try {
-            var url = urlText
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                url = "https://$url"
-            }
-            val uri = java.net.URI(url)
-            val domain = (uri.host ?: urlText).lowercase().removePrefix("www.")
-
-            // Keep the complete URL identifier because keyword rules can target
-            // nested paths, query values, or fragments. Usage limits aggregate
-            // every matching identifier later, so URL changes remain combined.
-            val path = uri.rawPath.orEmpty().let { if (it == "/") "" else it }
-            val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-            val fragment = uri.rawFragment?.let { "#$it" }.orEmpty()
-            val identifier = "$domain$path$query$fragment"
-
-            SiteInfo(domain, identifier)
-        } catch (e: Exception) {
-            SiteInfo(urlText, urlText)
-        }
-    }
-
 
     private fun saveInitialSession() {
         if (!trackingEnabled) return

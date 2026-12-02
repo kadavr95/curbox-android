@@ -187,15 +187,30 @@ class KeywordBlocker : BaseBlocker() {
     }
 
     // Saved rows can outlive their page, so only act on one while it is on screen.
-    private fun isShowingNow(snapshot: WebsiteStatsEntity): Boolean {
+    private fun isShowingNow(snapshot: WebsiteStatsEntity): Boolean =
+        isShowingNow(snapshot.packageName, snapshot.urlIdentifier)
+
+    private fun isShowingNow(packageName: String, urlIdentifier: String): Boolean {
         val observation = lastWebsiteObservation ?: return false
-        if (observation.packageName != snapshot.packageName ||
-            observation.urlIdentifier != snapshot.urlIdentifier
+        if (observation.packageName != packageName ||
+            observation.urlIdentifier != urlIdentifier
         ) return false
-        val foreground = runCatching {
-            service.rootInActiveWindow?.packageName?.toString()
-        }.getOrNull()
-        return foreground == snapshot.packageName
+        return runCatching {
+            val root = service.rootInActiveWindow ?: return false
+            if (root.packageName?.toString() != packageName) return false
+            val urlBarInfo = URL_BAR_ID_LIST[packageName] ?: return false
+            if (!urlBarInfo.ignoreWhileFocused) return true
+
+            val urlBar = AccessibilityHelper.findElementById(root, urlBarInfo.displayUrlBarId)
+                ?: return false
+            val current = WebsiteObservation.fromUrlBar(
+                packageName,
+                (urlBar.text ?: urlBar.contentDescription)?.toString(),
+                urlBar.isFocused,
+                urlBarInfo.ignoreWhileFocused
+            )
+            current == observation
+        }.getOrDefault(false)
     }
 
     private fun markSnapshotAsObserved(snapshot: WebsiteStatsEntity): Boolean =
@@ -242,8 +257,7 @@ class KeywordBlocker : BaseBlocker() {
         for (group in eligible) {
             val window = group.config?.schedule?.activeWindow(now) ?: continue
             if (isUsageLimitExceeded(group, window)) {
-                if (!claimBlock(packageName, urlIdentifier, group.id)) return
-                handleBlocking(group, packageName)
+                handleBlocking(group, packageName, urlIdentifier)
                 return
             }
         }
@@ -280,9 +294,11 @@ class KeywordBlocker : BaseBlocker() {
     private fun blockTarget(packageName: String, urlIdentifier: String, groupId: String): String =
         "$groupId\u0000$packageName\u0000$urlIdentifier"
 
-    private fun handleBlocking(group: KeywordGroup, packageName: String) {
+    private fun handleBlocking(group: KeywordGroup, packageName: String, urlIdentifier: String) {
         Thread.sleep(250)
-        if (destroyed) return
+        // An observation may be queued while Chrome has already started editing another address.
+        if (destroyed || !isShowingNow(packageName, urlIdentifier)) return
+        if (!claimBlock(packageName, urlIdentifier, group.id)) return
         // Back + Home can leave the tab on the blocked page, so leave it from the URL bar.
         if (!replaceBlockedPage(packageName)) {
             service.pressBack()

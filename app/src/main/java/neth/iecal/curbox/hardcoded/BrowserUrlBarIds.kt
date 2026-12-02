@@ -9,6 +9,7 @@ val URL_BAR_ID_LIST = mapOf(
     ),
     "com.android.chrome" to BrowserUrlBarInfo(
         displayUrlBarId = "com.android.chrome:id/url_bar",
+        ignoreWhileFocused = true,
     ),
     "com.brave.browser" to BrowserUrlBarInfo(
         displayUrlBarId = "com.brave.browser:id/url_bar",
